@@ -4,7 +4,7 @@ A single-file Bash script that benchmarks Linux servers across CPU, memory, disk
 
 ```
 ╔═══════════════════════════════════════╗
-║    SERVER AUDITOR v9.0                ║
+║    SERVER AUDITOR v10.0                ║
 ╚═══════════════════════════════════════╝
 ```
 
@@ -13,15 +13,15 @@ A single-file Bash script that benchmarks Linux servers across CPU, memory, disk
 ## Features
 
 - **Automatic hardware profiling** — detects MICRO / STANDARD / PERFORMANCE / ENTERPRISE tier and scales scoring targets accordingly
-- **Four benchmarks** — CPU (sysbench prime), memory bandwidth, disk 4K random IOPS (fio), and network speed (speedtest-cli)
+- **Four benchmarks** — CPU (sysbench prime), memory bandwidth, disk 4K random IOPS (fio), and network speed (Cloudflare edge via curl)
 - **Weighted scoring** — CPU 35% · Disk 30% · Network 25% · Memory 10%, each normalized 0–10 against the detected profile
 - **Visual report** — color-coded bar graphs, star rating, and per-component breakdown printed to terminal
 - **Gemini AI analysis** — sends results to Gemini 2.5 Flash for a concise verdict, bottleneck identification, workload fit, and one optimization recommendation
 - **JSON report** — saves a structured audit file to `/tmp/server-audit-<timestamp>.json` (chmod 600)
-- **Auto dependency management** — installs missing tools (sysbench, fio, jq, bc, speedtest-cli) via apt/dnf/yum and offers to remove them when done
-- **NVMe-aware disk detection** — correctly identifies NVMe vs SSD vs HDD via sysfs rotational flag and device name
-- **Fallback network test** — uses a curl-based download estimate if speedtest-cli is unavailable
-- **Safe cleanup** — temp files removed on exit via trap; full tool removal offered interactively at the end
+- **Auto dependency management** — installs only the missing tools (sysbench, fio, jq, bc, curl) via apt/dnf/yum and offers to remove exactly what it added
+- **NVMe-aware disk detection** — reports NVMe, SSD or HDD for the disk that holds the test directory
+- **Nearest-edge network test** — four parallel streams to Cloudflare for download and upload
+- **Safe cleanup** — temp files removed on exit via trap; removal never runs `autoremove` and never touches tools that were already installed
 
 ---
 
@@ -30,7 +30,8 @@ A single-file Bash script that benchmarks Linux servers across CPU, memory, disk
 - Linux (Ubuntu/Debian, RHEL/Fedora, or compatible)
 - Root access (`sudo`)
 - `curl`, `bash` (pre-installed on most distros)
-- Internet access for speedtest and optional Gemini API
+- Internet access for the network test and optional Gemini API
+- 2 GB free on the disk being tested
 
 ---
 
@@ -39,14 +40,20 @@ A single-file Bash script that benchmarks Linux servers across CPU, memory, disk
 ### Basic run (no AI analysis)
 
 ```bash
-sudo bash audit.sh
+sudo bash server-audit.sh
+```
+
+### Test a different disk
+
+```bash
+sudo AUDIT_DIR=/mnt/data bash server-audit.sh
 ```
 
 ### With Gemini AI analysis
 
 ```bash
 export GEMINI_API_KEY="your_key_here"
-sudo -E bash audit.sh
+sudo -E bash server-audit.sh
 ```
 
 > `-E` is required so `sudo` inherits your environment variables.
@@ -63,7 +70,7 @@ sudo -E bash audit.sh
 
 ```
 ═══════════════════════════════════════════════════════
-         SERVER PERFORMANCE REPORT v9.0
+         SERVER PERFORMANCE REPORT v10.0
 ═══════════════════════════════════════════════════════
   System : Ubuntu 24.04.1 LTS
   CPU    : Intel Xeon E5-2680 v4 × 8
@@ -141,10 +148,10 @@ After each run, a report is saved to `/tmp/server-audit-<timestamp>.json`:
 
 ## Notes
 
-- The script installs tools silently and asks to remove them at the end — useful for one-off audits on production servers
-- Network score may be 0 if the server blocks outbound speedtest traffic; the curl fallback gives a rough download estimate
+- The script installs tools silently and asks to remove the ones it added at the end. Without a terminal, it removes them
+- The network test transfers up to about 140 MB; the score is 0 if outbound HTTPS to speed.cloudflare.com is blocked
 - Gemini analysis is optional and purely additive — the script is fully functional without an API key
-- Disk benchmark writes a 256 MB temp file to `/tmp` and deletes it on completion
+- The disk benchmark writes 1 GB of temporary files to `/var/tmp` (or `AUDIT_DIR`) with direct I/O, then deletes them. RAM-backed filesystems are rejected
 
 ---
 

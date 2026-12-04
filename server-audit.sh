@@ -1,10 +1,10 @@
 #!/bin/bash
 
 # ==========================================
-# SERVER AUDITOR v9.0
-# Fixes: NVMe detection, FIO parsing, speedtest timeout,
-#        API key via env, scoring normalization, cleanup bugs,
-#        JSON permissions, star rating gap, TTY handling
+# SERVER AUDITOR v10.0
+# Fixes: disk test on real storage with direct I/O, memory parsing,
+#        cleanup removes only what was installed, network test
+#        against the nearest Cloudflare edge, valid JSON numbers
 # ==========================================
 
 # ==========================================
@@ -13,9 +13,10 @@
 
 # Set GEMINI_API_KEY as an environment variable before running:
 #   export GEMINI_API_KEY="your_key_here"
-#   sudo -E bash audit.sh
+#   sudo -E bash server-audit.sh
 GEMINI_MODEL="gemini-2.5-flash"
-SPEEDTEST_TIMEOUT=60  # seconds before giving up on speedtest
+NET_TIMEOUT=20                      # max seconds per network direction
+DISK_DIR="${AUDIT_DIR:-/var/tmp}"    # filesystem to benchmark
 
 # ==========================================
 # 2. SETUP & UTILS
@@ -31,29 +32,45 @@ NC='\033[0m'
 
 # Root check
 if [[ $EUID -ne 0 ]]; then
-    echo -e "${RED}Error: Run as root (sudo -E bash audit.sh)${NC}"
+    echo -e "${RED}Error: Run as root (sudo -E bash server-audit.sh)${NC}"
     exit 1
 fi
 
 # Temp file cleanup on exit
+WORK_DIR=""
+FIO_DIR=""
 temp_cleanup() {
-    rm -f /tmp/_audit_fio_test* /tmp/_audit_speedtest* 2>/dev/null
+    [ -n "$WORK_DIR" ] && rm -rf "$WORK_DIR"
+    [ -n "$FIO_DIR" ] && rm -rf "$FIO_DIR"
 }
 trap temp_cleanup EXIT
+trap 'exit 130' INT TERM
+WORK_DIR=$(mktemp -d) || exit 1
 
-# Full tool removal (called only on user request)
+# Packages added by this run (the only ones cleanup may remove)
+INSTALLED_BY_US=()
+
+list_packages() {
+    if command -v dpkg-query &>/dev/null; then
+        dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null | awk '$1=="ii"{print $2}'
+    elif command -v rpm &>/dev/null; then
+        rpm -qa --qf '%{NAME}.%{ARCH}\n'
+    fi | sort
+}
+
+# Tool removal (called only on user request)
 cleanup_tools() {
-    echo -e "\n${YELLOW}[+] Removing installed tools...${NC}"
-    local tools_to_remove=()
-    for pkg in neofetch sysbench fio jq bc speedtest-cli; do
-        dpkg -l "$pkg" &>/dev/null && tools_to_remove+=("$pkg")
-    done
-    if [ ${#tools_to_remove[@]} -gt 0 ]; then
-        apt-get remove --purge -y "${tools_to_remove[@]}" >/dev/null 2>&1
-        apt-get autoremove -y >/dev/null 2>&1
+    if [ ${#INSTALLED_BY_US[@]} -eq 0 ]; then
+        echo -e "${GREEN}[✓] Nothing was installed by this run.${NC}"
+        return
     fi
-    rm -f /etc/apt/sources.list.d/speedtest.list
-    echo -e "${GREEN}[✓] Cleanup complete.${NC}"
+    echo -e "\n${YELLOW}[+] Removing: ${INSTALLED_BY_US[*]}${NC}"
+    case "$(detect_pkg_manager)" in
+        apt) DEBIAN_FRONTEND=noninteractive apt-get purge -y "${INSTALLED_BY_US[@]}" >/dev/null 2>&1 ;;
+        dnf|yum) "$(detect_pkg_manager)" remove -y --setopt=clean_requirements_on_remove=0 "${INSTALLED_BY_US[@]}" >/dev/null 2>&1 ;;
+        *) false ;;
+    esac && echo -e "${GREEN}[✓] Cleanup complete.${NC}" \
+         || echo -e "${RED}[!] Cleanup failed. Remove manually: ${INSTALLED_BY_US[*]}${NC}"
 }
 
 # Wait for apt lock
@@ -80,7 +97,7 @@ detect_pkg_manager() {
 install_packages() {
     local pkg_mgr
     pkg_mgr=$(detect_pkg_manager)
-    local pkgs=("sysbench" "fio" "jq" "bc" "curl" "speedtest-cli")
+    local pkgs=("$@")
 
     case "$pkg_mgr" in
         apt)
@@ -100,7 +117,7 @@ install_packages() {
 }
 
 echo -e "${CYAN}╔═══════════════════════════════════════╗${NC}"
-echo -e "${CYAN}║    SERVER AUDITOR v9.0                ║${NC}"
+echo -e "${CYAN}║    SERVER AUDITOR v10.0                ║${NC}"
 echo -e "${CYAN}╚═══════════════════════════════════════╝${NC}"
 echo ""
 
@@ -110,18 +127,21 @@ echo ""
 echo -e "${YELLOW}[+] Checking required tools...${NC}"
 
 MISSING=()
-for cmd in sysbench fio jq bc speedtest-cli; do
+for cmd in sysbench fio jq bc curl; do
     command -v "$cmd" &>/dev/null || MISSING+=("$cmd")
 done
 
 if [ ${#MISSING[@]} -gt 0 ]; then
     echo -e "${YELLOW}[+] Installing: ${MISSING[*]}${NC}"
-    install_packages
+    list_packages > "$WORK_DIR/before"
+    install_packages "${MISSING[@]}"
+    list_packages > "$WORK_DIR/after"
+    mapfile -t INSTALLED_BY_US < <(comm -13 "$WORK_DIR/before" "$WORK_DIR/after")
 fi
 
 # Verify critical tools after install
 FAILED=()
-for cmd in sysbench fio jq bc; do
+for cmd in sysbench fio jq bc curl; do
     command -v "$cmd" &>/dev/null || FAILED+=("$cmd")
 done
 if [ ${#FAILED[@]} -gt 0 ]; then
@@ -151,20 +171,18 @@ OS_NAME=${OS_NAME:-"Linux"}
 KERNEL=$(uname -r)
 UPTIME_STR=$(uptime -p 2>/dev/null || uptime | sed 's/.*up /up /' | cut -d, -f1-2)
 
-# --- Correct disk type detection ---
-DISK_TYPE="HDD"
-for disk in $(lsblk -d -o NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do
-    ROTA=$(cat /sys/block/${disk}/queue/rotational 2>/dev/null)
-    if [[ "$ROTA" == "0" ]]; then
-        # Non-rotating: check if NVMe by block device name
-        if [[ "$disk" == nvme* ]]; then
-            DISK_TYPE="NVMe"
-        else
-            DISK_TYPE="SSD"
-        fi
-        break
+# --- Type of the disk that holds the test directory ---
+DISK_FS=$(findmnt -no FSTYPE -T "$DISK_DIR" 2>/dev/null)
+DISK_SRC=$(findmnt -no SOURCE -T "$DISK_DIR" 2>/dev/null | sed 's/\[.*//')
+DISK_TYPE="Unknown"
+if [[ -b "$DISK_SRC" ]]; then
+    # Walk down to the physical disk (handles partitions, LVM, md)
+    read -r DISK_NAME ROTA < <(lblk=$(lsblk -snro NAME,TYPE,ROTA "$DISK_SRC" 2>/dev/null); awk '$2=="disk"{print $1, $3; exit}' <<< "$lblk")
+    if   [[ "$ROTA" == "1" ]]; then DISK_TYPE="HDD"
+    elif [[ "$DISK_NAME" == nvme* ]]; then DISK_TYPE="NVMe"
+    elif [[ "$ROTA" == "0" ]]; then DISK_TYPE="SSD"
     fi
-done
+fi
 
 # --- CPU frequency ---
 CPU_MHZ=$(lscpu 2>/dev/null | awk -F: '/CPU MHz/{gsub(/^[ \t]+/,"",$2); printf "%.0f", $2; exit}')
@@ -212,34 +230,39 @@ echo ""
 # ==========================================
 
 # --- NETWORK TEST ---
-echo -ne "${YELLOW}[....] Running Network Speedtest (${SPEEDTEST_TIMEOUT}s timeout)... \r${NC}"
+# Four parallel streams against the nearest Cloudflare edge
+NET_URL="https://speed.cloudflare.com"
+NET_STREAMS=4
 
-DL_MBPS=0; UL_MBPS=0; PING=0; NET_STATUS="FAILED"
+net_mbps() {  # $1 = down | up
+    local i start end bytes
+    rm -f "$WORK_DIR"/net.*
+    start=$(date +%s.%N)
+    for (( i=0; i<NET_STREAMS; i++ )); do
+        if [[ "$1" == "down" ]]; then
+            curl -s --max-time "$NET_TIMEOUT" -o /dev/null -w '%{http_code} %{size_download}\n' \
+                "$NET_URL/__down?bytes=25000000" > "$WORK_DIR/net.$i" &
+        else
+            head -c 10000000 /dev/zero | curl -s --max-time "$NET_TIMEOUT" -o /dev/null \
+                -H 'Content-Type: application/octet-stream' -w '%{http_code} %{size_upload}\n' \
+                --data-binary @- "$NET_URL/__up" > "$WORK_DIR/net.$i" &
+        fi
+    done
+    wait
+    end=$(date +%s.%N)
+    # 000 = timed out before a reply; the bytes moved still count
+    bytes=$(cat "$WORK_DIR"/net.* | awk '$1==200 || $1==000 {s+=$2} END{printf "%.0f", s}')
+    awk -v b="$bytes" -v s="$start" -v e="$end" 'BEGIN{printf "%.2f", (e>s) ? b*8/(e-s)/1000000 : 0}'
+}
 
-if command -v speedtest-cli &>/dev/null; then
-    ST_OUTPUT=$(timeout "$SPEEDTEST_TIMEOUT" speedtest-cli --simple --secure 2>/dev/null)
-
-    if [ -n "$ST_OUTPUT" ]; then
-        _PING=$(echo "$ST_OUTPUT" | awk '/^Ping:/{print $2}')
-        _DL=$(echo  "$ST_OUTPUT" | awk '/^Download:/{print $2}')
-        _UL=$(echo  "$ST_OUTPUT" | awk '/^Upload:/{print $2}')
-
-        [[ "$_PING" =~ ^[0-9.]+$ ]] && PING=$_PING
-        [[ "$_DL"   =~ ^[0-9.]+$ ]] && DL_MBPS=$_DL
-        [[ "$_UL"   =~ ^[0-9.]+$ ]] && UL_MBPS=$_UL
-
-        (( $(echo "$DL_MBPS > 0" | bc -l) )) && NET_STATUS="OK"
-    fi
-else
-    # Fallback: crude curl-based estimate (not accurate, but better than nothing)
-    echo -e "${YELLOW}[!] speedtest-cli unavailable. Using fallback download estimate.${NC}"
-    DL_BYTES=$(curl -s --max-time 10 -w "%{size_download}" -o /dev/null \
-        "https://speed.hetzner.de/100MB.bin" 2>/dev/null)
-    if [[ "$DL_BYTES" =~ ^[0-9]+$ && "$DL_BYTES" -gt 0 ]]; then
-        DL_MBPS=$(echo "scale=1; $DL_BYTES * 8 / 10 / 1000000" | bc)
-        NET_STATUS="ESTIMATED"
-    fi
-fi
+echo -ne "${YELLOW}[....] Running Network Test... \r${NC}"
+PING=$(for i in 1 2 3 4 5; do
+        curl -s --max-time 5 -o /dev/null -w '%{time_namelookup} %{time_connect}\n' "$NET_URL/__down?bytes=0"
+    done | awk '$2>0 {v=($2-$1)*1000; if (m=="" || v<m) m=v} END{printf "%.1f", m}')
+DL_MBPS=$(net_mbps down)
+UL_MBPS=$(net_mbps up)
+NET_STATUS="OK"
+(( $(echo "$DL_MBPS > 0" | bc -l) )) || NET_STATUS="FAILED"
 
 echo -e "${GREEN}[✓] Network Test Complete${NC}                          "
 
@@ -254,39 +277,40 @@ echo -e "${GREEN}[✓] CPU Test Complete (${CPU_RES} eps)${NC}                "
 echo -ne "${YELLOW}[....] Running Memory Bandwidth Test... \r${NC}"
 MEM_RES=$(sysbench memory --memory-block-size=1M --memory-total-size=4G \
     --threads="$CPU_CORES" run 2>/dev/null \
-    | awk '/transferred.*MiB/{gsub(/[()]/,""); print $NF}' \
-    | grep -o '[0-9.]*' | head -1)
+    | sed -n 's|.*(\([0-9.]*\) MiB/sec).*|\1|p')
 [[ "$MEM_RES" =~ ^[0-9.]+$ ]] || MEM_RES=0
 echo -e "${GREEN}[✓] Memory Test Complete (${MEM_RES} MiB/s)${NC}           "
 
 # --- DISK TEST ---
-echo -ne "${YELLOW}[....] Running Disk I/O Benchmark... \r${NC}"
+echo -ne "${YELLOW}[....] Running Disk I/O Benchmark on ${DISK_DIR}... \r${NC}"
 
-FIO_JSON=$(fio \
-    --name=rand_rw \
-    --ioengine=libaio \
-    --rw=randrw \
-    --bs=4k \
-    --size=256M \
-    --numjobs=4 \
-    --runtime=15 \
-    --group_reporting \
-    --time_based \
-    --filename=/tmp/_audit_fio_test \
-    --output-format=json \
-    2>/dev/null)
+READ_IOPS=0; WRITE_IOPS=0; TOTAL_IOPS=0; DISK_ERR=""
+FREE_MB=$(df -Pm "$DISK_DIR" 2>/dev/null | awk 'NR==2{print $4}')
 
-READ_IOPS=0; WRITE_IOPS=0; TOTAL_IOPS=0
-
-if [ -n "$FIO_JSON" ]; then
-    READ_IOPS=$(echo "$FIO_JSON"  | jq -r '.jobs[0].read.iops  | floor' 2>/dev/null)
-    WRITE_IOPS=$(echo "$FIO_JSON" | jq -r '.jobs[0].write.iops | floor' 2>/dev/null)
-    [[ "$READ_IOPS"  =~ ^[0-9]+$ ]] || READ_IOPS=0
-    [[ "$WRITE_IOPS" =~ ^[0-9]+$ ]] || WRITE_IOPS=0
-    TOTAL_IOPS=$(( READ_IOPS + WRITE_IOPS ))
+if [[ "$DISK_FS" == "tmpfs" || "$DISK_FS" == "ramfs" ]]; then
+    DISK_ERR="${DISK_DIR} is held in RAM; set AUDIT_DIR to a directory on disk"
+elif (( ${FREE_MB:-0} < 2048 )); then
+    DISK_ERR="less than 2 GB free in ${DISK_DIR}"
+elif FIO_DIR=$(mktemp -d -p "$DISK_DIR" audit.XXXXXX); then
+    # 4 jobs x queue depth 8, 1 GB total, bypassing the page cache
+    if fio --name=rand_rw --ioengine=libaio --direct=1 --rw=randrw --bs=4k \
+           --size=256M --numjobs=4 --iodepth=8 --runtime=30 --time_based \
+           --group_reporting --directory="$FIO_DIR" \
+           --output-format=json --output="$WORK_DIR/fio.json" >/dev/null 2>&1; then
+        READ_IOPS=$(jq -r '.jobs[0].read.iops  | floor' "$WORK_DIR/fio.json" 2>/dev/null)
+        WRITE_IOPS=$(jq -r '.jobs[0].write.iops | floor' "$WORK_DIR/fio.json" 2>/dev/null)
+        [[ "$READ_IOPS"  =~ ^[0-9]+$ ]] || READ_IOPS=0
+        [[ "$WRITE_IOPS" =~ ^[0-9]+$ ]] || WRITE_IOPS=0
+        TOTAL_IOPS=$(( READ_IOPS + WRITE_IOPS ))
+    else
+        DISK_ERR="fio failed (does ${DISK_FS} support direct I/O?)"
+    fi
+    rm -rf "$FIO_DIR"
+else
+    DISK_ERR="cannot write to ${DISK_DIR}"
 fi
 
-rm -f /tmp/_audit_fio_test 2>/dev/null
+[ -n "$DISK_ERR" ] && echo -e "${RED}[!] Disk test failed: ${DISK_ERR}${NC}"
 echo -e "${GREEN}[✓] Disk Test Complete (${TOTAL_IOPS} IOPS)${NC}           "
 
 # ==========================================
@@ -299,8 +323,8 @@ calc_score() {
     (( $(echo "$val == 0" | bc -l) )) && { echo "0.0"; return; }
     local s
     s=$(echo "scale=2; ($val / $target) * 10" | bc -l)
-    (( $(echo "$s > 10" | bc -l) )) && s="10.0"
-    echo "$s"
+    (( $(echo "$s > 10" | bc -l) )) && s="10"
+    printf '%.2f\n' "$s"
 }
 
 S_NET=$(calc_score "$DL_MBPS"   "$NET_T")
@@ -310,6 +334,7 @@ S_DSK=$(calc_score "$TOTAL_IOPS" "$IOPS_T")
 
 # Weighted: CPU 35%, Disk 30%, Network 25%, Memory 10%
 FINAL_SCORE=$(echo "scale=1; ($S_CPU * 0.35) + ($S_DSK * 0.30) + ($S_NET * 0.25) + ($S_MEM * 0.10)" | bc -l)
+FINAL_SCORE=$(printf '%.1f' "$FINAL_SCORE")
 
 get_stars() {
     local s=$1
@@ -344,7 +369,7 @@ score_bar() {
 # ==========================================
 clear
 echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}"
-echo -e "${BLUE}         SERVER PERFORMANCE REPORT v9.0                ${NC}"
+echo -e "${BLUE}         SERVER PERFORMANCE REPORT v10.0                ${NC}"
 echo -e "${BLUE}═══════════════════════════════════════════════════════${NC}"
 echo -e "  System : ${OS_NAME}"
 echo -e "  CPU    : ${CPU_MODEL} × ${CPU_CORES}"
@@ -356,15 +381,13 @@ echo -e "${BLUE}-------------------------------------------------------${NC}"
 # Network
 if [ "$NET_STATUS" = "FAILED" ]; then
     echo -e "  Network   ${RED}FAILED${NC}  (timeout or no connectivity)"
-elif [ "$NET_STATUS" = "ESTIMATED" ]; then
-    echo -e "  Network ↓ ${YELLOW}~${DL_MBPS} Mbps${NC} (estimated, no speedtest-cli)"
 else
     echo -e "  Network ↓ ${GREEN}${DL_MBPS} Mbps${NC}  ↑ ${GREEN}${UL_MBPS} Mbps${NC}  ping ${PING}ms"
 fi
 
 echo -e "  CPU       ${GREEN}${CPU_RES} eps${NC}  (${CPU_CORES}-thread, prime to 20000)"
 echo -e "  Memory    ${GREEN}${MEM_RES} MiB/s${NC}"
-echo -e "  Disk      ${GREEN}${TOTAL_IOPS} IOPS${NC}  (4K random R+W)"
+echo -e "  Disk      ${GREEN}${TOTAL_IOPS} IOPS${NC}  (4K random R+W, ${DISK_DIR} on ${DISK_TYPE})"
 echo -e "${BLUE}-------------------------------------------------------${NC}"
 
 # Subscores
@@ -439,6 +462,7 @@ cat > "$REPORT_FILE" <<EOF
     "cpu_cores": $CPU_CORES,
     "ram_gb": $RAM_GB,
     "disk_type": "$DISK_TYPE",
+    "disk_test_dir": "$DISK_DIR",
     "uptime": "$UPTIME_STR",
     "ip": "$SERVER_IP",
     "org": "$DATACENTER"
@@ -468,10 +492,9 @@ echo -e "\n${CYAN}  Report saved to ${REPORT_FILE}${NC}"
 # 10. CLEANUP PROMPT
 # ==========================================
 echo ""
-if [ -c /dev/tty ]; then
+keep_tools="n"
+if [ ${#INSTALLED_BY_US[@]} -gt 0 ] && { : < /dev/tty; } 2>/dev/null; then
     read -rp "Keep audit tools installed? (y/N): " keep_tools < /dev/tty
-else
-    keep_tools="n"
 fi
 
 if [[ "$keep_tools" =~ ^[Yy]$ ]]; then
